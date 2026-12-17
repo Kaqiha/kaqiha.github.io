@@ -1,0 +1,536 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Chang</title>
+<style>
+  :root{--bg:#14171f;--panel:#1e2330;--cell:#2b3244;--text:#e8eaf0;--you:#4cc9f0;--ai:#f72585;--wall:#ffd166;--bad:#ef476f}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,sans-serif;display:flex;justify-content:center;touch-action:manipulation;user-select:none;-webkit-user-select:none}
+  main{width:100%;max-width:480px;padding:8px}
+  .row{display:flex;gap:6px;align-items:center;margin:6px 0}
+  select,button{font:inherit;color:var(--text);background:var(--panel);border:1px solid #3a4256;border-radius:10px;min-height:44px}
+  select{flex:1;padding:0 8px}
+  button{flex:1;cursor:pointer;font-weight:600}
+  button:active{filter:brightness(1.4)}
+  button:disabled{opacity:.35}
+  button.on{border-color:var(--wall);color:var(--wall)}
+  #status{text-align:center;min-height:2.6em;font-size:15px}
+  #board{width:100%;max-height:62vh;display:block;margin:0 auto}
+  .info{justify-content:space-between;font-size:14px}
+  .pad{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:6px}
+  .pad button{min-height:50px;font-size:20px}
+  .pad .txt{font-size:15px}
+  p{font-size:13px;opacity:.7;line-height:1.4}
+</style>
+</head>
+<body>
+<main>
+  <div class="row">
+    <select id="level" aria-label="Difficulty">
+      <option value="easy">Easy</option>
+      <option value="medium" selected>Medium</option>
+      <option value="hard">Hard</option>
+    </select>
+    <select id="count" aria-label="Walls per player">
+      <option value="5">5 walls</option>
+      <option value="10" selected>10 walls</option>
+      <option value="15">15 walls</option>
+      <option value="99">Unlimited</option>
+    </select>
+    <button id="new">New game</button>
+  </div>
+  <div class="row info">
+    <span style="color:var(--you)">● You: <b id="myWalls"></b> walls</span>
+    <span style="color:var(--ai)">● AI: <b id="aiWalls"></b> walls</span>
+  </div>
+  <div id="status"></div>
+  <svg id="board" viewBox="0 0 424 424"></svg>
+  <div class="row">
+    <button id="modeMove">Move</button>
+    <button id="modeWall">Wall</button>
+    <button id="rotate">Rotate</button>
+  </div>
+  <div class="pad">
+    <button id="cancel" class="txt">Cancel</button>
+    <button data-d="0" aria-label="Up">▲</button>
+    <button id="place" class="txt">Place wall</button>
+    <button data-d="3" aria-label="Left">◀</button>
+    <button data-d="2" aria-label="Down">▼</button>
+    <button data-d="1" aria-label="Right">▶</button>
+  </div>
+  <p>Reach row <b>j</b> (top) before the AI reaches row <b>a</b>. Each turn, move one square or place a 2-long wall. A wall can never cut off a player's last route. If the pawns are face to face you can jump over (or step around if the jump is blocked).<br>
+  Wall mode: tap the board or use the arrows to aim, then press Place wall.</p>
+</main>
+
+<script id="engine">
+"use strict";
+// Cells are r*10+c (r=0 is row a). Directions: 0 up, 1 right, 2 down, 3 left.
+// Moves: 0-99 pawn to cell, 100-180 horizontal wall, 181-261 vertical wall.
+const N = 10, W = 9, WIN = 1e6;
+const DR = [1,0,-1,0], DC = [0,1,0,-1];
+const NB = new Int16Array(400);
+for (let i = 0; i < 100; i++) for (let d = 0; d < 4; d++) {
+  const r = (i/10|0) + DR[d], c = i%10 + DC[d];
+  NB[i*4+d] = (r<0||r>9||c<0||c>9) ? -1 : r*10+c;
+}
+
+function newState(walls) {
+  return { pos:[0,99], left:[walls,walls], turn:0,
+           hw:new Uint8Array(81), vw:new Uint8Array(81), blk:new Uint8Array(400) };
+}
+
+function setWall(s, id, on) {
+  const v = id >= 181, k = id - (v ? 181 : 100), r = k/9|0, c = k%9, x = r*10+c, d = on ? 1 : -1;
+  if (v) {
+    s.vw[k] = on ? 1 : 0;
+    for (const a of [x, x+10]) { s.blk[a*4+1] += d; s.blk[(a+1)*4+3] += d; }
+  } else {
+    s.hw[k] = on ? 1 : 0;
+    for (const a of [x, x+1]) { s.blk[a*4] += d; s.blk[(a+10)*4+2] += d; }
+  }
+}
+
+function wallFits(s, id) {
+  const v = id >= 181, k = id - (v ? 181 : 100), r = k/9|0, c = k%9;
+  if (s.hw[k] || s.vw[k]) return false;
+  if (v) return !(r>0 && s.vw[k-9]) && !(r<8 && s.vw[k+9]);
+  return !(c>0 && s.hw[k-1]) && !(c<8 && s.hw[k+1]);
+}
+
+const queue = new Int16Array(100);
+// Distance from every cell to player p's goal row (99 = unreachable).
+function distField(s, p, out) {
+  out.fill(99);
+  let h = 0, t = 0;
+  const row = p === 0 ? 90 : 0;
+  for (let c = 0; c < 10; c++) { out[row+c] = 0; queue[t++] = row+c; }
+  while (h < t) {
+    const x = queue[h++];
+    for (let d = 0; d < 4; d++) {
+      const y = NB[x*4+d];
+      if (y >= 0 && out[y] === 99 && !s.blk[x*4+d]) { out[y] = out[x]+1; queue[t++] = y; }
+    }
+  }
+  return out;
+}
+
+const tmpA = new Uint8Array(100), tmpB = new Uint8Array(100);
+// Returns [dist0, dist1] after adding the wall, or null if illegal.
+function tryWall(s, id) {
+  if (!wallFits(s, id)) return null;
+  setWall(s, id, true);
+  const a = distField(s, 0, tmpA)[s.pos[0]];
+  const b = a < 99 ? distField(s, 1, tmpB)[s.pos[1]] : 99;
+  setWall(s, id, false);
+  return (a < 99 && b < 99) ? [a, b] : null;
+}
+
+function pawnMoves(s) {
+  const me = s.pos[s.turn], op = s.pos[1-s.turn], res = [];
+  for (let d = 0; d < 4; d++) {
+    const y = NB[me*4+d];
+    if (y < 0 || s.blk[me*4+d]) continue;
+    if (y !== op) { res.push(y); continue; }
+    const z = NB[y*4+d];
+    if (z >= 0 && !s.blk[y*4+d]) { res.push(z); continue; }
+    for (const e of [(d+1)%4, (d+3)%4]) {
+      const w = NB[y*4+e];
+      if (w >= 0 && !s.blk[y*4+e]) res.push(w);
+    }
+  }
+  return res;
+}
+
+// Applies a move (-1 = pass) and returns what is needed to undo it.
+function apply(s, m) {
+  const p = s.turn, old = s.pos[p];
+  if (m >= 100) { setWall(s, m, true); s.left[p]--; }
+  else if (m >= 0) s.pos[p] = m;
+  s.turn = 1-p;
+  return old;
+}
+function undo(s, m, old) {
+  const p = 1 - s.turn;
+  s.turn = p;
+  if (m >= 100) { setWall(s, m, false); s.left[p]++; }
+  else if (m >= 0) s.pos[p] = old;
+}
+
+// Edges (cell*4+dir) along one shortest path.
+function pathEdges(s, p, field) {
+  const res = [];
+  let x = s.pos[p];
+  while (field[x] > 0) {
+    let found = false;
+    for (let d = 0; d < 4; d++) {
+      const y = NB[x*4+d];
+      if (y >= 0 && !s.blk[x*4+d] && field[y] === field[x]-1) { res.push(x*4+d); x = y; found = true; break; }
+    }
+    if (!found) break;
+  }
+  return res;
+}
+// The wall ids that would cut a given edge.
+function cutters(e, set) {
+  let x = e >> 2, d = e & 3;
+  if (d === 2) { x -= 10; d = 0; }
+  if (d === 3) { x -= 1; d = 1; }
+  const r = x/10|0, c = x%10;
+  if (d === 0) { if (c < 9) set.add(100+r*9+c); if (c > 0) set.add(100+r*9+c-1); }
+  else { if (r < 9) set.add(181+r*9+c); if (r > 0) set.add(181+(r-1)*9+c); }
+}
+
+// Useful walls, scored by how much they slow the opponent compared with us.
+function wallMoves(s, f, limit, wide) {
+  const me = s.turn, op = 1-me;
+  if (s.left[me] <= 0) return [];
+  const cand = new Set();
+  for (const e of pathEdges(s, op, f[op])) cutters(e, cand);
+  if (wide) {
+    for (const e of pathEdges(s, me, f[me])) cutters(e, cand);
+    for (let id = 100; id < 262; id++) {
+      const k = (id-100)%81, r = k/9|0, c = k%9;
+      for (const q of s.pos)
+        if (Math.abs(r+.5-(q/10|0)) < 2 && Math.abs(c+.5-q%10) < 2) cand.add(id);
+    }
+  }
+  const d0 = [f[0][s.pos[0]], f[1][s.pos[1]]], res = [];
+  for (const id of cand) {
+    const d = tryWall(s, id);
+    if (!d) continue;
+    const gain = (d[op]-d0[op]) - (d[me]-d0[me]);
+    if (wide || gain > 0) res.push({ m:id, gain });
+  }
+  res.sort((a,b) => b.gain - a.gain);
+  return res.slice(0, limit);
+}
+
+/* ---------- AI levels ---------- */
+const rnd = n => Math.random()*n | 0;
+
+function fields(s) {
+  return [distField(s, 0, new Uint8Array(100)), distField(s, 1, new Uint8Array(100))];
+}
+
+function bestStep(s, f) {
+  const p = s.turn, ms = pawnMoves(s);
+  if (!ms.length) return -1;
+  let best = [], bd = 1e9;
+  for (const m of ms) {
+    const d = (p === 0 ? m >= 90 : m < 10) ? -1 : f[p][m];
+    if (d < bd) { bd = d; best = [m]; } else if (d === bd) best.push(m);
+  }
+  return best[rnd(best.length)];
+}
+
+function easyMove(s) {
+  const f = fields(s), ms = pawnMoves(s), roll = Math.random();
+  if (roll < 0.25 && ms.length) return ms[rnd(ms.length)];
+  if (roll < 0.35) {
+    const w = wallMoves(s, f, 20, false);
+    if (w.length) return w[rnd(w.length)].m;
+  }
+  return bestStep(s, f);
+}
+
+function mediumMove(s) {
+  const f = fields(s), me = s.turn, op = 1-me;
+  const step = bestStep(s, f);
+  if (step >= 0 && (me === 0 ? step >= 90 : step < 10)) return step;
+  const behind = f[me][s.pos[me]] >= f[op][s.pos[op]];
+  const w = wallMoves(s, f, 4, false);
+  if (w.length && (behind || f[op][s.pos[op]] <= 4) && w[0].gain >= 2 && Math.random() < 0.7)
+    return w[rnd(Math.min(2, w.length))].m;
+  return step >= 0 ? step : (w.length ? w[0].m : -1);
+}
+
+let deadline = 0, nodes = 0;
+const TIMEOUT = {};
+const table = new Map();
+
+function keyOf(s) {
+  let k = s.pos[0]+","+s.pos[1]+","+s.turn+","+s.left[0]+","+s.left[1]+",";
+  for (let i = 0; i < 81; i++) if (s.hw[i] || s.vw[i]) k += String.fromCharCode(200 + i*2 + s.vw[i]);
+  return k;
+}
+
+function evaluate(s, f) {
+  const me = s.turn, op = 1-me, a = f[me][s.pos[me]], b = f[op][s.pos[op]];
+  let v = (b - a)*100 + (Math.min(s.left[me],20) - Math.min(s.left[op],20))*130 + 55;
+  // Race decided: the side that cannot be walled any more and arrives first.
+  if (s.left[op] === 0 && a <= b) v += 2000 - a*10;
+  if (s.left[me] === 0 && b < a) v -= 2000 - b*10;
+  return v;
+}
+
+function search(s, depth, alpha, beta, ply) {
+  if ((++nodes & 127) === 0 && Date.now() > deadline) throw TIMEOUT;
+  const prev = 1 - s.turn;
+  if (prev === 0 ? s.pos[0] >= 90 : s.pos[1] < 10) return -(WIN - ply);
+  const f = fields(s);
+  if (depth <= 0) {
+    // A pawn one step from its goal wins at once.
+    const goal = m => s.turn === 0 ? m >= 90 : m < 10;
+    if (f[s.turn][s.pos[s.turn]] <= 2 && pawnMoves(s).some(goal)) return WIN - ply - 1;
+    return evaluate(s, f);
+  }
+  const key = keyOf(s), hit = table.get(key), a0 = alpha;
+  if (hit && hit.depth >= depth && Math.abs(hit.v) < WIN/2) {
+    if (hit.flag === 0) return hit.v;
+    if (hit.flag > 0 && hit.v >= beta) return hit.v;
+    if (hit.flag < 0 && hit.v <= alpha) return hit.v;
+  }
+  const me = s.turn;
+  const steps = pawnMoves(s).sort((x,y) => f[me][x] - f[me][y]);
+  const walls = wallMoves(s, f, depth >= 3 ? 14 : 8, depth >= 3).map(w => w.m);
+  const list = steps.slice(0,1).concat(walls.slice(0,4), steps.slice(1), walls.slice(4));
+  if (hit && list.includes(hit.m)) { list.splice(list.indexOf(hit.m), 1); list.unshift(hit.m); }
+  if (!list.length) list.push(-1);
+  let best = -Infinity, bm = list[0], first = true;
+  for (const m of list) {
+    const old = apply(s, m);
+    let v;
+    try {
+      if (first) v = -search(s, depth-1, -beta, -alpha, ply+1);
+      else {
+        v = -search(s, depth-1, -alpha-1, -alpha, ply+1);
+        if (v > alpha && v < beta) v = -search(s, depth-1, -beta, -alpha, ply+1);
+      }
+    } finally { undo(s, m, old); }
+    first = false;
+    if (v > best) { best = v; bm = m; }
+    if (v > alpha) alpha = v;
+    if (alpha >= beta) break;
+  }
+  table.set(key, { depth, v:best, m:bm, flag: best <= a0 ? -1 : best >= beta ? 1 : 0 });
+  return best;
+}
+
+function hardMove(s, history, ms) {
+  table.clear();
+  nodes = 0;
+  deadline = Date.now() + ms;
+  const f = fields(s), me = s.turn;
+  const steps = pawnMoves(s).sort((x,y) => f[me][x] - f[me][y]);
+  const win = steps.find(m => me === 0 ? m >= 90 : m < 10);
+  if (win !== undefined) return win;
+  let list = steps.concat(wallMoves(s, f, 60, true).map(w => w.m));
+  if (!list.length) return -1;
+  let best = list[0];
+  for (let depth = 1; depth <= 12; depth++) {
+    let alpha = -Infinity, bm = null;
+    try {
+      for (const m of list) {
+        // Small penalty for going back and forth.
+        const pen = (m < 100 && history.includes(m)) ? 30 : 0;
+        const old = apply(s, m);
+        let v;
+        try {
+          if (bm === null) v = -search(s, depth-1, -Infinity, Infinity, 1) - pen;
+          else {
+            v = -search(s, depth-1, -(alpha+pen)-1, -(alpha+pen), 1) - pen;
+            if (v > alpha) v = -search(s, depth-1, -Infinity, -(alpha+pen), 1) - pen;
+          }
+        } finally { undo(s, m, old); }
+        if (v > alpha) { alpha = v; bm = m; }
+      }
+    } catch (e) {
+      if (e !== TIMEOUT) throw e;
+      if (bm !== null) best = bm;   // list is best-first, so this is safe
+      break;
+    }
+    best = bm;
+    list = [bm].concat(list.filter(m => m !== bm));
+    if (Math.abs(alpha) > WIN/2) break;
+  }
+  return best;
+}
+
+function chooseMove(s, level, history) {
+  if (level === "easy") return easyMove(s);
+  if (level === "medium") return mediumMove(s);
+  return hardMove(s, history || [], 1800);
+}
+</script>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const SIZE = 40, X0 = 20, Y0 = 4;
+let S, level, mode, aim, over, busy, history, worker = null, game = 0, last;
+
+const name = i => (i%10+1) + "abcdefghij"[i/10|0];
+const cx = i => X0 + (i%10)*SIZE, cy = i => Y0 + (9-(i/10|0))*SIZE;
+const aimId = () => (aim.v ? 181 : 100) + aim.r*9 + aim.c;
+
+function wallSvg(id, color, opacity) {
+  const v = id >= 181, k = id - (v ? 181 : 100), r = k/9|0, c = k%9;
+  const x = X0 + (c+1)*SIZE, y = Y0 + (9-r)*SIZE;
+  const [x1,y1,x2,y2] = v ? [x, y-SIZE+3, x, y+SIZE-3] : [x-SIZE+3, y, x+SIZE-3, y];
+  return `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${color}" stroke-width="7" stroke-linecap="round" opacity="${opacity}"/>`;
+}
+
+function draw(msg) {
+  const mine = !over && !busy && S.turn === 0;
+  const moves = mine && mode === "move" ? pawnMoves(S) : [];
+  let h = "";
+  for (let i = 0; i < 100; i++) {
+    const hi = moves.includes(i);
+    h += `<rect x="${cx(i)+2}" y="${cy(i)+2}" width="36" height="36" rx="5" fill="${hi ? "#3d5a80" : i>=90 ? "#24485a" : i<10 ? "#4a2440" : "#2b3244"}"/>`;
+  }
+  for (let i = 0; i < 10; i++)
+    h += `<text x="${X0+i*SIZE+20}" y="420" fill="#aab" font-size="13" text-anchor="middle">${i+1}</text>
+          <text x="9" y="${Y0+(9-i)*SIZE+25}" fill="#aab" font-size="13" text-anchor="middle">${"abcdefghij"[i]}</text>`;
+  for (let k = 0; k < 81; k++) {
+    if (S.hw[k]) h += wallSvg(100+k, "#ffd166", 1);
+    if (S.vw[k]) h += wallSvg(181+k, "#ffd166", 1);
+  }
+  ["#4cc9f0","#f72585"].forEach((col,p) =>
+    h += `<circle cx="${cx(S.pos[p])+20}" cy="${cy(S.pos[p])+20}" r="13" fill="${col}" stroke="#fff" stroke-width="2"/>`);
+  const legal = mode === "wall" && mine && S.left[0] > 0 && !!tryWall(S, aimId());
+  if (mode === "wall" && mine) h += wallSvg(aimId(), legal ? "#fff" : "#ef476f", .75);
+  $("board").innerHTML = h;
+
+  $("myWalls").textContent = S.left[0] > 50 ? "∞" : S.left[0];
+  $("aiWalls").textContent = S.left[1] > 50 ? "∞" : S.left[1];
+  $("modeMove").classList.toggle("on", mode === "move");
+  $("modeWall").classList.toggle("on", mode === "wall");
+  $("modeWall").disabled = S.left[0] <= 0;
+  $("rotate").disabled = $("cancel").disabled = mode !== "wall";
+  $("place").disabled = !legal;
+  document.querySelectorAll("[data-d]").forEach(b => {
+    b.disabled = !mine || (mode === "move" && stepFor(+b.dataset.d) === undefined);
+  });
+  if (msg !== undefined) last = msg;
+  let status = last;
+  if (mode === "wall" && mine && !legal) status = "A wall can't go there (overlap, crossing, or it traps a player).";
+  $("status").textContent = status;
+}
+
+// Which legal move an arrow button means (includes jumps and side steps).
+function stepFor(d) {
+  const me = S.pos[0], ms = pawnMoves(S), one = NB[me*4+d];
+  if (one < 0 || S.blk[me*4+d]) return undefined;
+  if (ms.includes(one)) return one;
+  const two = NB[one*4+d];              // one square is the AI: jump
+  return (two >= 0 && ms.includes(two)) ? two : undefined;
+}
+
+function finish() {
+  if (S.pos[0] >= 90) { over = true; draw("🎉 You win!"); }
+  else if (S.pos[1] < 10) { over = true; draw("The AI wins. Press New game to retry."); }
+  return over;
+}
+
+function play(m) {
+  if (over || busy || S.turn !== 0) return;
+  apply(S, m);
+  mode = "move";
+  if (finish()) return;
+  aiTurn();
+}
+
+function makeWorker() {
+  try {
+    const src = $("engine").textContent +
+      "\nonmessage=e=>{const d=e.data;postMessage({game:d.game,m:chooseMove(d.s,d.level,d.history)})};";
+    const w = new Worker(URL.createObjectURL(new Blob([src], {type:"text/javascript"})));
+    w.onmessage = e => { if (e.data.game === game) aiDone(e.data.m); };
+    w.onerror = () => { worker = null; if (busy) aiHere(); };
+    return w;
+  } catch (e) { return null; }
+}
+function aiHere() {
+  const id = game;
+  setTimeout(() => { if (id === game) aiDone(chooseMove(S, level, history)); }, 60);
+}
+function aiTurn() {
+  busy = true;
+  draw("AI is thinking…");
+  if (worker) worker.postMessage({ game, s:S, level, history });
+  else aiHere();
+}
+function aiDone(m) {
+  if (!busy) return;
+  const id = game;
+  setTimeout(() => {
+    if (id !== game) return;
+    apply(S, m);
+    busy = false;
+    if (m >= 0 && m < 100) history = history.concat(m).slice(-6);
+    if (finish()) return;
+    let text = "AI passed.";
+    if (m >= 100) {
+      const k = m - (m >= 181 ? 181 : 100);
+      text = `AI placed a ${m >= 181 ? "vertical" : "horizontal"} wall near ${name((k/9|0)*10 + k%9)}.`;
+    } else if (m >= 0) text = `AI moved to ${name(m)}.`;
+    // No legal move and no walls: skip your turn.
+    if (!pawnMoves(S).length && !(S.left[0] > 0 && wallMoves(S, fields(S), 1, true).length)) {
+      S.turn = 1; aiTurn(); return;
+    }
+    draw(text + " Your turn.");
+  }, 250);
+}
+
+function start() {
+  game++;
+  if (worker) worker.terminate();
+  worker = makeWorker();
+  S = newState(+$("count").value);
+  level = $("level").value;
+  mode = "move"; aim = { r:4, c:4, v:false };
+  over = false; busy = false; history = [99];
+  draw("Your turn. You are blue, starting on 1a.");
+}
+
+function arrow(d) {
+  if (over || busy) return;
+  if (mode === "wall") {
+    aim.r = Math.max(0, Math.min(8, aim.r + DR[d]));
+    aim.c = Math.max(0, Math.min(8, aim.c + DC[d]));
+    draw();
+  } else {
+    const m = stepFor(d);
+    if (m !== undefined) play(m);
+  }
+}
+const setMode = m => { if (over || busy) return; if (m === "wall" && S.left[0] <= 0) return; mode = m; draw(); };
+const rotate = () => { if (mode === "wall") { aim.v = !aim.v; draw(); } };
+const place = () => { if (mode === "wall" && S.left[0] > 0 && !busy && !over && tryWall(S, aimId())) play(aimId()); };
+
+document.querySelectorAll("[data-d]").forEach(b => b.onclick = () => arrow(+b.dataset.d));
+$("modeMove").onclick = $("cancel").onclick = () => setMode("move");
+$("modeWall").onclick = () => setMode("wall");
+$("rotate").onclick = rotate;
+$("place").onclick = place;
+$("new").onclick = $("level").onchange = $("count").onchange = start;
+
+$("board").addEventListener("click", e => {
+  if (over || busy) return;
+  const b = $("board"), pt = new DOMPoint(e.clientX, e.clientY).matrixTransform(b.getScreenCTM().inverse());
+  const x = (pt.x - X0)/SIZE, y = 10 - (pt.y - Y0)/SIZE;   // board units from bottom-left
+  if (mode === "wall") {
+    aim.c = Math.max(0, Math.min(8, Math.round(x)-1));
+    aim.r = Math.max(0, Math.min(8, Math.round(y)-1));
+    draw();
+  } else if (x >= 0 && x < 10 && y >= 0 && y < 10) {
+    const i = Math.floor(y)*10 + Math.floor(x);
+    if (pawnMoves(S).includes(i)) play(i);
+  }
+});
+
+document.addEventListener("keydown", e => {
+  const d = { ArrowUp:0, ArrowRight:1, ArrowDown:2, ArrowLeft:3 }[e.key];
+  if (d !== undefined) { e.preventDefault(); arrow(d); }
+  else if (e.key === "w") setMode(mode === "wall" ? "move" : "wall");
+  else if (e.key === "r") rotate();
+  else if (e.key === "Enter" && mode === "wall") { e.preventDefault(); place(); }
+  else if (e.key === "Escape") setMode("move");
+});
+
+start();
+</script>
+</body>
+</html>
