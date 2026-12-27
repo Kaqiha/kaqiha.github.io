@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Artificial Imagination</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #0b0b14; color: #eceaf6; font: 16px/1.5 system-ui, sans-serif; }
+  main { max-width: 1100px; margin: 0 auto; padding: 16px; }
+  canvas { display: block; width: 100%; height: auto; border-radius: 16px; }
+  #grid { display: grid; margin-top: 16px; gap: 16px; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); }
+  .card { background: #15142a; border: 1px solid #2e2c4d; border-radius: 12px; overflow: hidden; }
+  .preview { aspect-ratio: 16 / 10; overflow: hidden; background: #fff; position: relative; }
+  .preview iframe { width: 400%; height: 400%; border: 0; transform: scale(.25); transform-origin: 0 0; pointer-events: none; }
+  .info { padding: 12px 14px; }
+  .info a { color: #b9adff; font-weight: 600; text-decoration: none; }
+  .info a:hover { text-decoration: underline; }
+  .info p { margin: 4px 0 0; color: #a7a3c2; font-size: 14px; }
+</style>
+</head>
+<body>
+<main>
+  <canvas id="art" width="1600" height="640" role="img" aria-label="Artificial Imagination title image"></canvas>
+  <div id="grid"></div>
+</main>
+
+<script>
+const FOLDER = "Imagination";
+const isHtml = name => /\.html?$/i.test(name);
+const pathFor = name => FOLDER + "/" + encodeURIComponent(name);
+
+/* ---------- Finding the files ---------- */
+
+// Local servers (python -m http.server, VS Code Live Server) list folder contents
+async function fromListing() {
+  const res = await fetch(FOLDER + "/", { cache: "no-store" });
+  if (!res.ok) return [];
+  const doc = new DOMParser().parseFromString(await res.text(), "text/html");
+  const base = new URL(FOLDER + "/", location.href);
+  return [...doc.querySelectorAll("a[href]")]
+    .map(a => new URL(a.getAttribute("href"), base))
+    .filter(u => u.origin === base.origin &&
+                 u.pathname.slice(0, u.pathname.lastIndexOf("/") + 1) === base.pathname)
+    .map(u => decodeURIComponent(u.pathname.split("/").pop()))
+    .filter(isHtml);
+}
+
+// GitHub Pages has no folder listing, so ask the GitHub API
+async function fromGitHub() {
+  if (!location.hostname.endsWith(".github.io")) return [];
+  const owner = location.hostname.split(".")[0];
+  const dirs = location.pathname.split("/").slice(1, -1);
+  const repo = dirs.length ? dirs.shift() : location.hostname;
+  const path = [...dirs, FOLDER].join("/");
+  const res = await fetch(`https://api.github.com/repos/${owner}/${repo}/contents/${path}`);
+  if (!res.ok) return [];
+  return (await res.json()).filter(f => f.type === "file" && isHtml(f.name)).map(f => f.name);
+}
+
+// Any other host: optional Imagination/files.json, e.g. ["one.html", "two.html"]
+async function fromManifest() {
+  const res = await fetch(FOLDER + "/files.json", { cache: "no-store" });
+  return res.ok ? (await res.json()).filter(isHtml) : [];
+}
+
+async function discover() {
+  for (const find of [fromListing, fromGitHub, fromManifest]) {
+    try {
+      const names = await find();
+      if (names.length) return names;
+    } catch (e) { /* try the next method */ }
+  }
+  return [];
+}
+
+/* ---------- Reading each page ---------- */
+
+function describe(name, source) {
+  const doc = new DOMParser().parseFromString(source, "text/html");
+  const title = doc.querySelector("title")?.textContent.trim()
+             || doc.querySelector("h1")?.textContent.trim()
+             || name.replace(/\.html?$/i, "");
+  return {
+    name, source, title,
+    summary: doc.querySelector('meta[name="description"]')?.content || name,
+    elements: doc.querySelectorAll("*").length,
+    colors: source.match(/#[0-9a-f]{6}\b|#[0-9a-f]{3}\b/gi) || []
+  };
+}
+
+/* ---------- Title image ---------- */
+
+const canvas = document.getElementById("art");
+const ctx = canvas.getContext("2d");
+
+function hash(text) {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619);
+  return h >>> 0;
+}
+
+function random(seed) {
+  return () => {
+    seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function toHex(color) {
+  ctx.fillStyle = color;
+  return ctx.fillStyle;           // browser normalises to #rrggbb
+}
+
+function hslHex(h) {
+  return toHex(`hsl(${h}, 80%, 65%)`);
+}
+
+function drawArt(pages) {
+  const W = canvas.width, H = canvas.height;
+  ctx.globalCompositeOperation = "source-over";
+  ctx.fillStyle = "#0d0c1c";
+  ctx.fillRect(0, 0, W, H);
+  ctx.globalCompositeOperation = "lighter";
+
+  const nodes = pages.map((page, i) => {
+    const rand = random(hash(page.name + page.source));
+    const own = page.colors.length
+      ? toHex(page.colors[Math.floor(rand() * page.colors.length)])
+      : null;
+    // Very dark colours would be invisible, so swap them for a generated hue
+    const bright = own && Math.max(...[1, 3, 5].map(k => parseInt(own.slice(k, k + 2), 16))) > 110;
+    return {
+      color: bright ? own : hslHex(Math.floor(rand() * 360)),
+      x: W * (i + 0.2 + rand() * 0.6) / pages.length,
+      y: H * (0.15 + rand() * 0.7),
+      r: Math.max(110, Math.min(380, 900 / Math.sqrt(pages.length))) * (0.7 + rand() * 0.6),
+      dots: Math.min(160, 20 + page.elements),
+      rand
+    };
+  });
+
+  nodes.forEach((n, i) => {
+    const glow = ctx.createRadialGradient(n.x, n.y, 0, n.x, n.y, n.r);
+    glow.addColorStop(0, n.color + "99");
+    glow.addColorStop(1, n.color + "00");
+    ctx.fillStyle = glow;
+    ctx.fillRect(n.x - n.r, n.y - n.r, n.r * 2, n.r * 2);
+
+    ctx.fillStyle = n.color;
+    for (let d = 0; d < n.dots; d++) {
+      const angle = d * 2.39996 + n.rand() * 0.4;
+      const dist = n.r * 0.8 * Math.sqrt(d / n.dots);
+      ctx.beginPath();
+      ctx.arc(n.x + Math.cos(angle) * dist, n.y + Math.sin(angle) * dist, 1 + n.rand() * 3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const next = nodes[i + 1];
+    if (next) {
+      ctx.strokeStyle = n.color + "88";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(n.x, n.y);
+      ctx.bezierCurveTo((n.x + next.x) / 2, n.y - 160, (n.x + next.x) / 2, next.y + 160, next.x, next.y);
+      ctx.stroke();
+    }
+  });
+
+  ctx.globalCompositeOperation = "source-over";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.shadowColor = "#000";
+  ctx.shadowBlur = 24;
+  ctx.fillStyle = "#fff";
+  ctx.font = "600 110px Georgia, serif";
+  ctx.fillText("Artificial Imagination", W / 2, H / 2, W - 80);
+  ctx.shadowBlur = 0;
+}
+
+/* ---------- Cards ---------- */
+
+function card(page) {
+  const el = document.createElement("article");
+  el.className = "card";
+  el.innerHTML = '<div class="preview"><iframe sandbox="allow-scripts" loading="lazy" tabindex="-1"></iframe></div>' +
+                 '<div class="info"><a></a><p></p></div>';
+  const frame = el.querySelector("iframe");
+  frame.title = "Preview of " + page.title;
+  frame.src = pathFor(page.name);
+  const link = el.querySelector("a");
+  link.href = pathFor(page.name);
+  link.textContent = page.title;
+  el.querySelector("p").textContent = page.summary;
+  return el;
+}
+
+function show(pages) {
+  pages.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+  drawArt(pages);
+  document.getElementById("grid").replaceChildren(...pages.map(card));
+}
+
+(async () => {
+  drawArt([]);
+  const names = await discover();
+  const pages = await Promise.all(names.map(async name => {
+    try {
+      const res = await fetch(pathFor(name), { cache: "no-store" });
+      return describe(name, res.ok ? await res.text() : "");
+    } catch (e) {
+      return describe(name, "");
+    }
+  }));
+  show(pages);
+})();
+</script>
+</body>
+</html>
